@@ -1,11 +1,13 @@
-# The verifier (requirements VF1 to VF6). The repository app never hashes bytes or checks
-# signatures, so this job does it for every staged upload: it downloads each file from the store,
-# checks its four digests against the published values, the OpenPGP .asc and the cosign bundle
-# against the pinned organisation keys, and the GitHub build attestation of every jar and POM. It
-# then reports verified or refused to the repository with its own OIDC token. Only verified files
-# are ever served.
+# The verifier (requirements VF1 to VF6). The repository app never reads bytes or checks
+# signatures, so this job does it for every staged upload: it reads the upload's manifest (the list
+# of files the release declared) from the repository's private staging store and downloads every
+# file through one-off links the repository gives it (it holds no storage key). It checks each
+# file's size, each checksum file (.md5, .sha1, .sha256, .sha512) against its file, the OpenPGP .asc
+# and the cosign bundle against the pinned organisation keys, and the GitHub build attestation of
+# every jar and POM. It then reports verified or refused with its own OIDC token. Only verified
+# releases can be promoted into the served store.
 #
-# When it runs: the repository app starts it at once after each accepted publish (VF6), through a
+# When it runs: the repository app starts it at once after each completed upload (VF6), through a
 # GitHub App that may only start the workflows of this repository, which holds this workflow
 # alone. Once a day as a safety net, for an upload whose start failed. And by hand. Starts that
 # arrive while a run is busy queue as one.
@@ -19,18 +21,27 @@
 name: verify
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      target:
+        # The dev app on enterprisedatalabs.dev starts its runs with dev: its own identity rule,
+        # uploads and stores; nothing of it reaches production.
+        description: production or dev
+        type: choice
+        options: [production, dev]
+        default: production
   schedule:
     - cron: "41 4 * * *"
 
 permissions: {}
 
 concurrency:
-  group: verify
+  group: verify-${{ inputs.target || 'production' }}
   cancel-in-progress: false
 
 env:
-  REPOSITORY: https://maven.enterprisedatalabs.org
+  # The daily run (no inputs) is production.
+  REPOSITORY: ${{ inputs.target == 'dev' && 'https://maven.enterprisedatalabs.dev' || 'https://maven.enterprisedatalabs.org' }}
   JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
   JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
   COSIGN_URL: https://github.com/sigstore/cosign/releases/download/v3.1.5/cosign-linux-amd64
@@ -91,8 +102,8 @@ jobs:
           SIGNER_REPO: ${{ vars.EDL_ATTESTATION_SIGNER_REPO }}
         run: |
           set -euo pipefail
-          # GitHub's OIDC token lives about five minutes, so each call to the repository asks for a
-          # new one. It is set in this shell and masked, never printed or written to a file.
+          # GitHub's OIDC token lives minutes, so each call to the repository asks for a new one. It
+          # is set in this shell and masked, never printed or written to a file.
           fresh_token() {
             OIDC=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$REPOSITORY" | jq -r .value)
@@ -106,7 +117,10 @@ jobs:
           shown=0
           deferred=0
           after=""
-          # The repository lists whole uploads only, each with its file count, a page at a time.
+          SUMS=(md5 sha1 sha256 sha512)
+          is_sum() { [[ "$1" =~ \.(md5|sha1|sha256|sha512)$ ]]; }
+          is_sig() { [[ "$1" == *.asc || "$1" == *.sigstore.json ]]; }
+          # Completed uploads still staged, a page at a time, each with a one-off link to its manifest.
           while :; do
             fresh_token
             curl -fsS -H "Authorization: Bearer $OIDC" "$REPOSITORY/api/v1/pending?after=$after" > pending.json
@@ -117,45 +131,69 @@ jobs:
               mkdir -p "$d"
               reasons=()
               fetched=1
-              # An upload is judged only when every one of its files is listed (review finding 3).
-              want=$(jq -r --arg u "$u" '.uploads[] | select(.upload_id == $u) | .files' pending.json)
-              got=$(jq --arg u "$u" '[.files[] | select(.upload_id == $u)] | length' pending.json)
-              if [ "$want" != "$got" ]; then
+              # The manifest: written by the repository at publish, never by the release job. A link
+              # is a credential for one object for 15 minutes: never printed.
+              murl=$(jq -r --arg u "$u" '.uploads[] | select(.upload_id == $u) | .manifest' pending.json)
+              if ! curl -fsS --retry 3 -o "$d.manifest.json" "$murl"; then
                 deferred=$((deferred + 1))
-                echo "### $u: deferred, $got of $want files listed" >> "$GITHUB_STEP_SUMMARY"
-                rm -rf "$d"
+                echo "### $u: deferred, the manifest could not be read" >> "$GITHUB_STEP_SUMMARY"
+                rm -rf "$d" "$d.manifest.json"
                 continue
               fi
-              # Each file to its full path, so two files with one name cannot overwrite each other
-              # (review finding 4), and its four published digests checked (VF2, review finding 15).
-              while IFS=$'\t' read -r path sha256 sha512 sha1 md5 url; do
-                rel="${path#/}"
-                case "/$rel/" in */../*|*/./*|//) reasons+=("path:$path"); continue ;; esac
-                f="$d/$rel"
-                mkdir -p "$(dirname "$f")"
-                curl -fsSL --retry 3 -o "$f" "$url" || { fetched=0; echo "::warning::could not download $path"; continue; }
-                [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$sha256" ] || reasons+=("sha256:$path")
-                [ "$(sha512sum "$f" | cut -d' ' -f1)" = "$sha512" ] || reasons+=("sha512:$path")
-                [ "$(sha1sum "$f" | cut -d' ' -f1)" = "$sha1" ] || reasons+=("sha1:$path")
-                [ "$(md5sum "$f" | cut -d' ' -f1)" = "$md5" ] || reasons+=("md5:$path")
-              done < <(jq -r --arg u "$u" '.files[] | select(.upload_id == $u) | [.path, .sha256, .sha512, .sha1, .md5, .download] | @tsv' pending.json)
+              mapfile -t paths < <(jq -r '.files[].path' "$d.manifest.json")
+              # Every file, each to its full path (review finding 4), through download links asked for
+              # just before use, at most 100 paths a call. 404: the store does not hold the file, a
+              # fault of the upload, refused. Any other failure says nothing about the file: the
+              # upload is deferred to the next run, because a refusal is final.
+              for ((i = 0; i < ${#paths[@]} && fetched == 1; i += 100)); do
+                fresh_token
+                jq -n --arg u "$u" '{upload_id: $u, paths: $ARGS.positional}' --args "${paths[@]:i:100}" > ask.json
+                if ! curl -fsS -X POST -H "Authorization: Bearer $OIDC" -H "Content-Type: application/json" \
+                  --data @ask.json "$REPOSITORY/api/v1/download-links" > links.json; then
+                  fetched=0; echo "::warning::could not get download links"; break
+                fi
+                while IFS= read -r p; do reasons+=("not_allowed:$p"); done < <(jq -r '.not_allowed[]' links.json)
+                while IFS=$'\t' read -r path url; do
+                  rel="${path#/}"
+                  case "/$rel/" in */../*|*/./*|//) reasons+=("path:$path"); continue ;; esac
+                  f="$d/$rel"
+                  mkdir -p "$(dirname "$f")"
+                  code=$(curl -sS --retry 3 -o "$f" -w '%{http_code}' "$url") || code=000
+                  if [ "$code" = 404 ]; then reasons+=("missing:$path"); rm -f "$f"; continue; fi
+                  [ "$code" = 200 ] || { fetched=0; echo "::warning::could not download $path (HTTP $code)"; continue; }
+                done < <(jq -r '.links[] | [.path, .url] | @tsv' links.json)
+              done
+              rm -f ask.json links.json
               if [ "$fetched" -eq 0 ]; then
-                # A failed download says nothing about the files. The upload stays staged and the
-                # next run tries again. A refusal is final, so it is never made on a network fault.
                 deferred=$((deferred + 1))
                 echo "### $u: deferred, a download failed" >> "$GITHUB_STEP_SUMMARY"
-                rm -rf "$d"
+                rm -rf "$d" "$d.manifest.json"
                 continue
               fi
-              # Signatures on every primary file (VF3): the pinned OpenPGP key, good and neither
-              # expired nor revoked (review finding 20), the pinned cosign key, and the GitHub build
-              # attestation of jars and POMs.
+              # Sizes as declared, and every checksum file holding its file's digest (VF2).
+              while IFS=$'\t' read -r path size; do
+                f="$d/${path#/}"
+                [ -f "$f" ] || continue
+                [ "$(stat -c %s "$f")" = "$size" ] || reasons+=("size:$path")
+                is_sum "$path" && continue
+                for alg in "${SUMS[@]}"; do
+                  [ -f "$f.$alg" ] || { reasons+=("no_$alg:$path"); continue; }
+                  want=$(head -c 300 "$f.$alg" | awk 'NR == 1 { print tolower($1) }')
+                  [ "$want" = "$("${alg}sum" "$f" | cut -d' ' -f1)" ] || reasons+=("$alg:$path")
+                done
+              done < <(jq -r '.files[] | [.path, .size] | @tsv' "$d.manifest.json")
+              # Signatures on every file that is not a signature or checksum file (VF3): the pinned
+              # OpenPGP key, good and neither expired nor revoked (review finding 20), the pinned
+              # cosign key, and the GitHub build attestation of jars and POMs.
               checked=0
-              while IFS= read -r -d '' f; do
-                case "$f" in *.asc|*.sigstore.json) continue ;; esac
-                name="${f#"$d"/}"
+              listed=0
+              for path in "${paths[@]}"; do
+                if is_sum "$path" || is_sig "$path"; then continue; fi
+                listed=$((listed + 1))
+                f="$d/${path#/}"
+                [ -f "$f" ] || continue
                 if [ ! -f "$f.asc" ]; then
-                  reasons+=("no_asc:$name")
+                  reasons+=("no_asc:$path")
                 else
                   status=$(gpg --batch --status-fd 1 --verify "$f.asc" "$f" 2>/dev/null || true)
                   if grep -q '^\[GNUPG:\] GOODSIG ' <<< "$status" &&
@@ -163,16 +201,16 @@ jobs:
                     ! grep -qE '^\[GNUPG:\] (EXPKEYSIG|REVKEYSIG|EXPSIG|BADSIG|ERRSIG) ' <<< "$status"; then
                     :
                   else
-                    reasons+=("asc:$name")
+                    reasons+=("asc:$path")
                   fi
                 fi
                 if [ ! -f "$f.sigstore.json" ]; then
-                  reasons+=("no_bundle:$name")
+                  reasons+=("no_bundle:$path")
                 elif ! cosign verify-blob --key "$RUNNER_TEMP/cosign.pub" --bundle "$f.sigstore.json" "$f" > /dev/null 2>&1; then
-                  reasons+=("bundle:$name")
+                  reasons+=("bundle:$path")
                 fi
-                case "$f" in
-                  *.jar|*.pom)
+                case "$path" in
+                  /maven2/*.jar|/maven2/*.pom)
                     if gh attestation verify "$f" "${signer[@]}" --format json > attestation.json 2>/dev/null; then
                       if [ -z "$SIGNER_REPO" ] && [ "$shown" -eq 0 ]; then
                         # The field name is read from gh's JSON output (UNVERIFIED by a run).
@@ -181,13 +219,12 @@ jobs:
                         shown=1
                       fi
                     else
-                      reasons+=("attestation:$name")
+                      reasons+=("attestation:$path")
                     fi ;;
                 esac
                 checked=$((checked + 1))
-              done < <(find "$d" -type f -print0 | sort -z)
-              # Every primary file listed was checked, none fewer (review finding 4).
-              listed=$(jq --arg u "$u" '[.files[] | select(.upload_id == $u) | .path | select((endswith(".asc") or endswith(".sigstore.json")) | not)] | length' pending.json)
+              done
+              # Every main file the manifest lists was checked, none fewer (review finding 4).
               [ "$checked" -eq "$listed" ] || reasons+=("checked:${checked}_of_${listed}")
               if [ "${#reasons[@]}" -eq 0 ]; then action=verified; else action=refused; fi
               body=$(jq -n --arg a "$action" --arg u "$u" '{action: $a, upload_id: $u, reasons: $ARGS.positional}' --args "${reasons[@]}")
@@ -196,7 +233,7 @@ jobs:
                 --data "$body" "$REPOSITORY/api/v1/actions"
               echo "### $u: $action" >> "$GITHUB_STEP_SUMMARY"
               if [ "${#reasons[@]}" -gt 0 ]; then printf -- '- %s\n' "${reasons[@]}" >> "$GITHUB_STEP_SUMMARY"; fi
-              rm -rf "$d"
+              rm -rf "$d" "$d.manifest.json"
             done
             after="${uploads[-1]}"
             [ "$(jq -r '.more' pending.json)" = true ] || break

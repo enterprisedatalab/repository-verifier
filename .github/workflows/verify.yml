@@ -36,12 +36,14 @@ on:
 permissions: {}
 
 concurrency:
-  group: verify-${{ inputs.target || 'production' }}
+  group: verify-${{ inputs.target || vars.VERIFY_SCHEDULE_TARGET || 'production' }}
   cancel-in-progress: false
 
 env:
-  # The daily run (no inputs) is production.
-  REPOSITORY: ${{ inputs.target == 'dev' && 'https://maven.enterprisedatalabs.dev' || 'https://maven.enterprisedatalabs.org' }}
+  # The daily run (no inputs) is production, unless the repository variable VERIFY_SCHEDULE_TARGET
+  # says dev: so it is during the bootstrap, while only the dev app exists. Delete that variable
+  # when production goes live.
+  REPOSITORY: ${{ (inputs.target || vars.VERIFY_SCHEDULE_TARGET) == 'dev' && 'https://maven.enterprisedatalabs.dev' || 'https://maven.enterprisedatalabs.org' }}
   JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux-amd64
   JQ_SHA256: 020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
   COSIGN_URL: https://github.com/sigstore/cosign/releases/download/v3.1.5/cosign-linux-amd64
